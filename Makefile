@@ -1,39 +1,52 @@
-.PHONY: help install install-dev test lint format clean run
+.PHONY: help venv install install-dev test lint format clean run
+
+# Everything runs through the project venv, never a bare `pip`/`pytest` from PATH
+# (the old targets used `pip install --break-system-packages`, which installed into
+# ~/.local and left .venv empty). Override with: make VENV=/path/to/venv ...
+VENV ?= .venv
+PY   := $(VENV)/bin/python
 
 help:
 	@echo "Erebos - Development Tasks"
 	@echo ""
-	@echo "Available targets:"
-	@echo "  install      - Install package in current environment"
-	@echo "  install-dev  - Install with development dependencies"
+	@echo "Available targets (all use $(VENV)):"
+	@echo "  venv         - Create $(VENV) if it doesn't exist"
+	@echo "  install      - Install package (editable) into $(VENV)"
+	@echo "  install-dev  - Install with dev + cloud extras (tests need both)"
 	@echo "  test         - Run test suite with coverage"
 	@echo "  lint         - Run linters (black check, pylint, mypy)"
 	@echo "  format       - Auto-format code with black"
-	@echo "  clean        - Remove build artifacts and caches"
+	@echo "  clean        - Remove build artifacts and caches (keeps $(VENV))"
 	@echo "  run          - Run prototype CLI"
 	@echo ""
 
-install:
-	pip install --break-system-packages -e .
+$(PY):
+	python3 -m venv $(VENV)
+	$(PY) -m pip install -U pip
 
-install-dev:
-	pip install --break-system-packages -e ".[dev]"
+venv: $(PY)
 
-test:
-	pytest
+install: $(PY)
+	$(PY) -m pip install -e .
 
-lint:
+install-dev: $(PY)
+	$(PY) -m pip install -e ".[dev,cloud]"
+
+test: $(PY)
+	$(PY) -m pytest
+
+lint: $(PY)
 	@echo "Running black (check only)..."
-	black --check erebos tests
+	$(PY) -m black --check erebos tests
 	@echo ""
 	@echo "Running pylint..."
-	pylint erebos
+	$(PY) -m pylint erebos
 	@echo ""
 	@echo "Running mypy..."
-	mypy erebos
+	$(PY) -m mypy erebos
 
-format:
-	black erebos tests
+format: $(PY)
+	$(PY) -m black erebos tests
 
 clean:
 	rm -rf build/
@@ -43,8 +56,8 @@ clean:
 	rm -rf .mypy_cache
 	rm -rf .coverage
 	rm -rf htmlcov/
-	find . -type d -name __pycache__ -exec rm -rf {} +
-	find . -type f -name "*.pyc" -delete
+	find . -path ./$(VENV) -prune -o -type d -name __pycache__ -exec rm -rf {} +
+	find . -path ./$(VENV) -prune -o -type f -name "*.pyc" -delete
 
-run:
-	python3 prototype_cli.py
+run: $(PY)
+	$(PY) prototype_cli.py

@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68.0", "wheel"]
+requires = ["setuptools>=77.0", "wheel"]   # 77+: SPDX string in project.license
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,7 +8,7 @@ version = "0.1.0-dev"
 description = "Network-agnostic LLM harness with multi-provider routing and GTK4 interface"
 readme = "README.md"
 requires-python = ">=3.11"
-license = {text = "AGPL-3.0-only"}
+license = "AGPL-3.0-only"
 authors = [
     {name = "Jerry Jackson", email = "ohmytallest@gmail.com"}
 ]
@@ -16,7 +16,6 @@ keywords = ["llm", "ollama", "claude", "gemini", "gtk4", "ai", "linux"]
 classifiers = [
     "Development Status :: 2 - Pre-Alpha",
     "Intended Audience :: Developers",
-    "License :: OSI Approved :: GNU Affero General Public License v3",
     "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
