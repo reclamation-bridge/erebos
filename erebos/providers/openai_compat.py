@@ -2,13 +2,18 @@
 erebos/providers/openai_compat.py
 
 OpenAI-compatible provider client for any endpoint that speaks the
-/v1/chat/completions API — llama-swap, llama.cpp server, LM Studio,
-vLLM, Tailscale Aperture routing to any of the above, etc.
+chat/completions API — llama-swap, llama.cpp server, LM Studio,
+vLLM, Tailscale Aperture routing to any of the above, and cloud APIs
+that offer an OpenAI-compatible surface (e.g. Gemini, whose path is
+/v1beta/openai rather than /v1: pass api_prefix="/v1beta/openai").
 
-Provider type is determined by base_url at instantiation:
-    - "local"   : base_url points to localhost / 127.0.0.1
+Provider type is inferred from base_url unless passed explicitly:
+    - "local"   : base_url points to localhost / 127.0.0.1 / ::1
     - "network" : base_url points to any other host (Tailscale IP,
                   LAN IP, or public hostname)
+    - "cloud"   : never inferred; pass provider_type="cloud" for a
+                  third-party API so routing and privacy tiers see it
+                  for what it is
 
 This is intentionally NOT an openai-sdk dependency. Raw requests only,
 same as the Ollama provider — keeps transport under our control and
@@ -19,6 +24,7 @@ import json as _json
 import socket
 import time
 import logging
+from urllib.parse import urlsplit
 from datetime import datetime, timezone
 from typing import Generator, Optional
 
@@ -38,14 +44,27 @@ from .base import (
 logger = logging.getLogger(__name__)
 
 
+_PROVIDER_TYPES = ("local", "network", "cloud")
+
+
 def _infer_provider_type(base_url: str) -> str:
-    """Determine if this is a local or network endpoint from the URL."""
+    """Determine if this is a local or network endpoint from the URL.
+
+    Never returns "cloud": a URL alone can't tell a LAN box from a
+    third-party API, so cloud endpoints must say so explicitly.
+    """
     local_hosts = ("localhost", "127.0.0.1", "::1")
     try:
-        host = base_url.split("//")[-1].split(":")[0]
+        host = urlsplit(base_url).hostname or ""
         return "local" if host in local_hosts else "network"
     except Exception:
         return "network"
+
+
+def _normalize_prefix(api_prefix: str) -> str:
+    """"v1", "/v1", "/v1/" -> "/v1"; "" or "/" -> "" (no prefix)."""
+    stripped = (api_prefix or "").strip("/")
+    return f"/{stripped}" if stripped else ""
 
 
 class OpenAICompatClient(ProviderClient):
@@ -74,13 +93,28 @@ class OpenAICompatClient(ProviderClient):
                                         surfaced yet — add if needed)
 
     Configuration:
-        base_url  : Endpoint root, e.g. "http://100.126.134.91:8081"
-                    Do NOT include /v1 — this client appends it.
-        api_key   : Bearer token if the endpoint requires auth.
-                    Pass None for unauthenticated local endpoints.
-        timeout   : Request timeout in seconds (default: 60 — longer than
-                    Ollama default because llama.cpp model load can be slow)
-        label     : Human-readable name for display/logging
+        base_url      : Endpoint root, e.g. "http://100.126.134.91:8081".
+                        If it already ends in api_prefix, that suffix is
+                        dropped, so ".../v1" and "..." both work.
+        api_prefix    : Path between base_url and the API routes.
+                        Default "/v1" (OpenAI, llama-swap, vLLM, ...).
+                        Gemini: "/v1beta/openai".
+        api_key       : Bearer token if the endpoint requires auth.
+                        Pass None for unauthenticated local endpoints.
+        provider_type : "local" | "network" | "cloud". Inferred from
+                        base_url when omitted (never as "cloud").
+        timeout       : Request timeout in seconds (default: 60 — longer than
+                        Ollama default because llama.cpp model load can be slow)
+        label         : Human-readable name for display/logging
+
+    Gemini example:
+        OpenAICompatClient(
+            base_url="https://generativelanguage.googleapis.com",
+            api_prefix="/v1beta/openai",
+            api_key=GEMINI_API_KEY,
+            provider_type="cloud",
+            label="gemini",
+        )
     """
 
     provider_name: str = "openai_compat"
@@ -100,23 +134,41 @@ class OpenAICompatClient(ProviderClient):
         timeout: int = DEFAULT_TIMEOUT,
         label: Optional[str] = None,
         event_bus=None,
+        api_prefix: str = "/v1",
+        provider_type: Optional[str] = None,
         **config,
     ):
         """
         Args:
-            base_url : Endpoint root URL (no trailing slash, no /v1)
-            api_key  : Bearer token for auth — None if endpoint has no auth
-            timeout  : Request timeout for chat calls in seconds
-            label    : Human-readable label for logging/display
+            base_url      : Endpoint root URL (a trailing api_prefix is tolerated)
+            api_key       : Bearer token for auth — None if endpoint has no auth
+            timeout       : Request timeout for chat calls in seconds
+            label         : Human-readable label for logging/display
+            api_prefix    : API path prefix, default "/v1"
+            provider_type : "local" | "network" | "cloud"; inferred if None
         """
         super().__init__(event_bus=event_bus, **config)
-        self.base_url = base_url.rstrip("/").rstrip("/v1").rstrip("/")
+        self.api_prefix = _normalize_prefix(api_prefix)
+
+        # Drop a trailing api_prefix as a whole suffix. (The old
+        # .rstrip("/v1") stripped CHARACTERS, so "...:8081" became "...:808".)
+        url = base_url.rstrip("/")
+        if self.api_prefix and url.endswith(self.api_prefix):
+            url = url[: -len(self.api_prefix)]
+        self.base_url = url.rstrip("/")
+
         self.api_key = api_key
         self.timeout = timeout
         self.label = label or base_url
 
-        # Instance-level type based on actual URL
-        self.provider_type = _infer_provider_type(base_url)
+        if provider_type is None:
+            self.provider_type = _infer_provider_type(self.base_url)
+        elif provider_type in _PROVIDER_TYPES:
+            self.provider_type = provider_type
+        else:
+            raise ValueError(
+                f"provider_type must be one of {_PROVIDER_TYPES}, got {provider_type!r}"
+            )
 
         self._last_healthy: Optional[datetime] = None
 
@@ -131,9 +183,23 @@ class OpenAICompatClient(ProviderClient):
             headers["Authorization"] = f"Bearer {self.api_key}"
         return headers
 
-    def _v1(self, path: str) -> str:
-        """Build a full /v1/... URL."""
-        return f"{self.base_url}/v1/{path.lstrip('/')}"
+    def _api(self, path: str) -> str:
+        """Build a full URL under the API prefix ("/v1/..." by default)."""
+        return f"{self.base_url}{self.api_prefix}/{path.lstrip('/')}"
+
+    def _host_port(self) -> tuple[str, int]:
+        """Host and port for the socket probe.
+
+        Explicit port wins. Otherwise https -> 443; anything else keeps the
+        historical llama-swap default (DEFAULT_PORT). Before this, a URL with
+        no port (e.g. a cloud https endpoint) was always probed on 8081.
+        """
+        parts = urlsplit(self.base_url)
+        host = parts.hostname or ""
+        port = parts.port
+        if port is None:
+            port = 443 if parts.scheme == "https" else self.DEFAULT_PORT
+        return host, port
 
     # ---------------------------------------------------------------------------
     # Public Interface
@@ -143,7 +209,7 @@ class OpenAICompatClient(ProviderClient):
         """
         Return list of model identifiers available on this endpoint.
 
-        Uses GET /v1/models (standard OpenAI endpoint).
+        Uses GET {api_prefix}/models (standard OpenAI endpoint).
 
         Raises:
             ProviderConnectionError: Cannot reach endpoint.
@@ -152,7 +218,7 @@ class OpenAICompatClient(ProviderClient):
         """
         try:
             response = requests.get(
-                self._v1("models"),
+                self._api("models"),
                 headers=self._headers(),
                 timeout=self.HEALTH_TIMEOUT,
             )
@@ -196,16 +262,11 @@ class OpenAICompatClient(ProviderClient):
         """
         Check if this endpoint is reachable and responsive.
 
-        Socket check first (fast), then /v1/models API check.
+        Socket check first (fast), then {api_prefix}/models API check.
         Never raises — all exceptions captured into ProviderStatus.
         """
         start = time.monotonic()
-        raw_host = self.base_url.split("//")[-1].split(":")[0]
-        try:
-            port_str = self.base_url.split("//")[-1].split(":")[1].split("/")[0]
-            port = int(port_str)
-        except (IndexError, ValueError):
-            port = self.DEFAULT_PORT
+        raw_host, port = self._host_port()
 
         # Phase 1: socket check
         try:
@@ -243,7 +304,7 @@ class OpenAICompatClient(ProviderClient):
         # Phase 2: API check
         try:
             response = requests.get(
-                self._v1("models"),
+                self._api("models"),
                 headers=self._headers(),
                 timeout=self.HEALTH_TIMEOUT,
             )
@@ -317,7 +378,7 @@ class OpenAICompatClient(ProviderClient):
         """
         try:
             response = requests.post(
-                self._v1("chat/completions"),
+                self._api("chat/completions"),
                 headers=self._headers(),
                 json={
                     "model": model,
@@ -406,7 +467,7 @@ class OpenAICompatClient(ProviderClient):
         """
         try:
             with requests.post(
-                self._v1("chat/completions"),
+                self._api("chat/completions"),
                 headers=self._headers(),
                 json={
                     "model": model,
@@ -493,6 +554,7 @@ class OpenAICompatClient(ProviderClient):
         auth = "key=***" if self.api_key else "no auth"
         return (
             f"OpenAICompatClient(base_url={self.base_url!r}, "
+            f"api_prefix={self.api_prefix!r}, "
             f"type={self.provider_type!r}, "
             f"{auth}, "
             f"label={self.label!r})"

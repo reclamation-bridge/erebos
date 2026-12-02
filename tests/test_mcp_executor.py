@@ -1,5 +1,8 @@
 """MCPToolExecutor + build_executor tests with a mock MCP session (no server)."""
 import types, pytest
+
+pytest.importorskip("mcp", reason="MCP SDK not installed: pip install -e '.[mcp]' (or '.[dev]')")
+
 from erebos.providers.mcp_executor import MCPToolExecutor, build_executor
 from erebos.providers.cowork_executor import CoworkToolExecutor
 
